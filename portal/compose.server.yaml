@@ -5,7 +5,7 @@ services:
     image: training-portal:beta
     build: .
     ports:
-      - "${PORTAL_PORT:-8000}:8000"
+      - "${PORTAL_PORT:-80}:80"
     environment:
       DJANGO_DEBUG: "false"
       DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}"
