@@ -1,10 +1,15 @@
 import json
 from django.conf import settings
+from django.contrib import messages
 
 from django.shortcuts import render, get_object_or_404, redirect
+from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.decorators import login_required
-from django.http import JsonResponse, FileResponse
-from django.views.decorators.http import require_POST
+from django.http import JsonResponse, FileResponse, HttpResponse, Http404
+from django.utils.translation import override
+from django.views.decorators.cache import never_cache
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
+from django.views.decorators.http import require_http_methods, require_POST
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
@@ -14,6 +19,8 @@ from .validators import validate_yandex_form_url
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Count
 from django.urls import reverse
+from users.exports import accounts_workbook
+from users.forms import AccountCreationForm, AccountEditForm
 from users.models import Department, User
 from .models import Section, Lecture, LectureFile
 
@@ -83,6 +90,101 @@ def admin_view(request):
         'departments': Department.objects.annotate(user_count=Count('users')),
         'portal_users': User.objects.select_related('department').order_by('full_name', 'username'),
     })
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+@never_cache
+@sensitive_post_parameters('password')
+@sensitive_variables('columns', 'forms', 'accounts', 'workbook', 'password')
+def admin_user_create(request):
+    if request.user.role != 'admin':
+        return JsonResponse({'error': 'Доступно только администраторам.'}, status=403)
+    batch_limit = 50
+    fields = ('full_name', 'username', 'password')
+    if request.method == 'GET':
+        return render(request, 'player/admin_user_create.html', {'batch_limit': batch_limit})
+
+    columns = [request.POST.getlist(field) for field in fields]
+    count = len(columns[0])
+    if not 1 <= count <= batch_limit or any(len(column) != count for column in columns):
+        return JsonResponse({'error': f'Заполните от 1 до {batch_limit} строк.'}, status=400)
+
+    forms = [AccountCreationForm(dict(zip(fields, row))) for row in zip(*columns)]
+    seen = set()
+    errors = {}
+    with override('ru'):
+        for index, form in enumerate(forms, start=1):
+            form.is_valid()
+            username = form.cleaned_data.get('username')
+            if username in seen:
+                form.add_error('username', 'Этот логин уже указан в другой строке.')
+            elif username:
+                seen.add(username)
+            if form.errors:
+                errors[index] = [
+                    f'{form[field].label} — {message}'
+                    for field in fields
+                    for message in form[field].errors
+                ] + list(form.non_field_errors())
+    if errors:
+        return JsonResponse({'error': 'Проверьте данные в указанных строках.', 'rows': errors}, status=400)
+
+    accounts = []
+    new_users = []
+    for form in forms:
+        user = form.save(commit=False)
+        password = form.cleaned_data['password']
+        user.set_password(password)
+        new_users.append(user)
+        accounts.append((user.full_name, user.username, password))
+    workbook = accounts_workbook(accounts)
+    try:
+        User.objects.bulk_create(new_users)
+    except IntegrityError:
+        return JsonResponse({'error': 'Один из логинов уже занят. Измените его и повторите создание.'}, status=409)
+
+    response = HttpResponse(
+        workbook, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', status=201,
+    )
+    response['Content-Disposition'] = 'attachment; filename="portal-accounts.xlsx"'
+    return response
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+@never_cache
+@sensitive_post_parameters('password')
+@sensitive_variables('form', 'password')
+def admin_user_edit(request, user_id):
+    if request.user.role != 'admin':
+        return JsonResponse({'error': 'Доступно только администраторам.'}, status=403)
+    user = get_object_or_404(User, pk=user_id)
+    users_url = reverse('player:admin_panel', query={'users': '1'})
+    with override('ru'):
+        form = AccountEditForm(request.POST if request.method == 'POST' else None, instance=user)
+        if form.is_valid():
+            user = form.save(commit=False)
+            password = form.cleaned_data['password']
+            fields = [field for field in ('full_name', 'username') if field in form.changed_data]
+            if password:
+                user.set_password(password)
+                fields.append('password')
+            try:
+                if fields:
+                    with transaction.atomic():
+                        user.save(update_fields=fields)
+            except User.NotUpdated:
+                raise Http404 from None
+            except IntegrityError:
+                form.add_error('username', 'Этот логин уже занят.')
+            else:
+                if password and user.pk == request.user.pk:
+                    update_session_auth_hash(request, user)
+                messages.success(request, 'Данные пользователя сохранены.')
+                return redirect(users_url)
+
+        return render(request, 'player/admin_user_edit.html', {'form': form, 'users_url': users_url})
+
 
 # --- API для админки (AJAX) ---
 @login_required

@@ -1,0 +1,60 @@
+{% extends "player/_authed_base.html" %}
+{% load static %}
+{% block title %}Создание пользователей — Прииск Удерейский{% endblock %}
+
+{% block content %}
+<main class="portal-main admin-page flex-1 overflow-y-auto">
+  <div class="max-w-5xl mx-auto">
+    <a href="{% url 'player:admin_panel' %}" class="text-sm font-medium text-amber-700 hover:underline">← Панель администратора</a>
+    <h1 class="mt-3 mb-4 text-2xl font-semibold">Создание пользователей</h1>
+    <div class="bg-white rounded-xl border border-gray-200 p-5">
+      <form id="create-accounts" method="post" autocomplete="off" data-limit="{{ batch_limit }}">
+        {% csrf_token %}
+        <fieldset id="account-fields" class="space-y-4">
+          <div id="account-rows" class="space-y-3">
+            <div data-account-row class="rounded-lg border border-gray-200 bg-graphite-50 p-3">
+              <div class="grid gap-3 lg:grid-cols-3">
+                <label class="block min-w-0">
+                  <span class="text-sm font-medium text-gray-700">ФИО</span>
+                  <input name="full_name" required maxlength="200" class="mt-1 w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-amber-500 outline-none">
+                </label>
+                <label class="block min-w-0">
+                  <span class="text-sm font-medium text-gray-700">Логин</span>
+                  <input name="username" required maxlength="150" autocapitalize="off" spellcheck="false" class="mt-1 w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-amber-500 outline-none">
+                </label>
+                <div class="min-w-0">
+                  <label class="block">
+                    <span class="text-sm font-medium text-gray-700">Пароль</span>
+                    <input name="password" type="text" autocomplete="new-password" required maxlength="128" autocapitalize="off" spellcheck="false" class="mt-1 w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-amber-500 outline-none">
+                  </label>
+                  <button type="button" data-generate-password class="mt-2 text-sm font-medium text-amber-700 hover:underline">Сгенерировать пароль</button>
+                </div>
+              </div>
+              <p data-row-error role="alert" hidden class="mt-2 text-sm text-red-600"></p>
+              <button type="button" data-remove-account hidden class="mt-2 text-sm text-red-600 hover:underline">Удалить строку</button>
+            </div>
+          </div>
+          <button type="button" id="add-account-row" class="px-4 py-2 rounded-lg bg-amber-500 text-graphite-900 text-sm font-medium hover:bg-amber-600 disabled:opacity-50">+ Добавить строку</button>
+          <p id="account-error" role="alert" hidden class="text-sm text-red-600"></p>
+          <div class="border-t border-gray-200 pt-4 flex justify-end">
+            <button type="submit" class="px-4 py-2 rounded-lg bg-graphite-900 text-white text-sm font-medium hover:bg-graphite-700 disabled:opacity-50">Создать аккаунты</button>
+          </div>
+        </fieldset>
+      </form>
+
+      <section id="account-result" hidden>
+        <p id="account-result-message" role="status" class="font-medium"></p>
+        <p class="mt-2 text-sm text-gray-500">Таблица с ФИО, логинами и паролями доступна до закрытия страницы или создания следующей группы.</p>
+        <div class="mt-4 flex flex-wrap gap-2">
+          <a id="download-accounts" download="portal-accounts.xlsx" class="px-4 py-2 rounded-lg bg-graphite-900 text-white text-sm font-medium hover:bg-graphite-700">Скачать Excel</a>
+          <button type="button" id="create-more-accounts" class="px-4 py-2 rounded-lg border border-gray-200 text-sm font-medium hover:bg-gray-100">Создать ещё</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+{% endblock %}
+
+{% block extra_scripts %}
+  <script src="{% static 'js/admin-accounts.js' %}" defer></script>
+{% endblock %}

@@ -27,7 +27,6 @@ nano .env
 DJANGO_SECRET_KEY=сюда_результат_openssl
 DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,192.168.1.100
 DJANGO_CSRF_TRUSTED_ORIGINS=
-PORTAL_PORT=8000
 ```
 
 В ALLOWED_HOSTS только IP/имена, без протокола и порта. При обычном открытии сайта
@@ -59,10 +58,10 @@ docker compose -f compose.server.yaml exec app python manage.py createsuperuser
 docker compose -f compose.server.yaml exec app python manage.py shell -c "from users.models import User; User.objects.filter(is_superuser=True).update(role='admin')"
 ```
 
-С другого компьютера откройте `http://IP_СЕРВЕРА:8000`. Проверьте вход, загрузку PPTX,
+С другого компьютера откройте `http://IP_СЕРВЕРА`. Проверьте вход, загрузку PPTX,
 просмотр PDF/DOCX, мобильный вид и сохранность данных после перезапуска контейнера.
 Повторите с отключённым внешним интернетом. Согласуйте с администратором сети
-доступ сотрудников к TCP 8000 и ограничения доступа из остальных сетей с учётом
+доступ сотрудников к TCP 80 и ограничения доступа из остальных сетей с учётом
 правил публикации портов Docker.
 
 ## Перенос существующей базы и материалов
