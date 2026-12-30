@@ -1,7 +1,9 @@
 import json
 import io
 import subprocess
+import shutil
 from pathlib import Path
+from unittest import skipUnless
 from unittest.mock import patch
 from zipfile import ZipFile
 from tempfile import TemporaryDirectory
@@ -22,10 +24,13 @@ class DepartmentDeletionTests(TestCase):
         self.department = Department.objects.create(name='Удаляемый отдел')
         self.other = Department.objects.create(name='Другой отдел')
         self.admin = get_user_model().objects.create_user(
-            username='admin', role='admin', department=self.department,
+            username='admin', role='admin',
         )
-        self.member = get_user_model().objects.create_user(username='member', department=self.department)
-        self.outsider = get_user_model().objects.create_user(username='outsider', department=self.other)
+        self.admin.departments.add(self.department)
+        self.member = get_user_model().objects.create_user(username='member')
+        self.member.departments.add(self.department)
+        self.outsider = get_user_model().objects.create_user(username='outsider')
+        self.outsider.departments.add(self.other)
         self.client.force_login(self.admin)
         self.url = reverse('player:api_department_delete', args=[self.department.pk])
 
@@ -36,28 +41,28 @@ class DepartmentDeletionTests(TestCase):
         self.assertEqual(get_user_model().objects.count(), 3)
         for user in (self.admin, self.member):
             user.refresh_from_db()
-            self.assertIsNone(user.department_id)
+            self.assertIsNone(user.departments.first())
         self.assertEqual(self.admin.role, 'admin')
         self.assertEqual(self.member.role, 'user')
         self.outsider.refresh_from_db()
-        self.assertEqual(self.outsider.department_id, self.other.pk)
+        self.assertEqual(self.outsider.departments.get().pk, self.other.pk)
         page = self.client.get(reverse('player:admin_panel'))
         self.assertContains(page, 'data-act="del-department"')
         self.assertNotContains(page, 'Удаляемый отдел')
 
     def test_lectures_and_files_remain_and_restricted_access_is_not_made_public(self):
-        section = Section.objects.create(title='Материалы')
-        lecture = Lecture.objects.create(section=section, title='Закрытая лекция', is_public=False)
-        shared = Lecture.objects.create(section=section, title='Для двух отделов', is_public=False)
-        lecture.departments.add(self.department)
-        shared.departments.add(self.department, self.other)
+        section = Section.objects.create(title='Материалы', is_public=False)
+        lecture = Lecture.objects.create(section=section, title='Закрытая лекция')
+        shared = Lecture.objects.create(section=Section.objects.create(title='Другие', is_public=False), title='Для двух отделов')
+        lecture.section.departments.add(self.department)
+        shared.section.departments.add(self.department, self.other)
         obj = LectureFile.objects.create(lecture=lecture, name='test.pdf', type='pdf', file='test.pdf')
         self.client.post(self.url)
         lecture.refresh_from_db()
-        self.assertFalse(lecture.is_public)
-        self.assertFalse(lecture.departments.exists())
+        self.assertFalse(lecture.section.is_public)
+        self.assertFalse(lecture.section.departments.exists())
         self.assertTrue(LectureFile.objects.filter(pk=obj.pk).exists())
-        self.assertEqual(list(shared.departments.all()), [self.other])
+        self.assertEqual(list(shared.section.departments.all()), [self.other])
         self.member.refresh_from_db()
         self.assertFalse(Lecture.objects.visible_to(self.member).filter(pk=lecture.pk).exists())
         self.assertTrue(Lecture.objects.visible_to(self.outsider).filter(pk=shared.pk).exists())
@@ -72,7 +77,7 @@ class DepartmentDeletionTests(TestCase):
 
     def test_delete_empty_department_and_missing_department(self):
         url = reverse('player:api_department_delete', args=[self.other.pk])
-        self.outsider.department = None
+        self.outsider.departments.clear()
         self.outsider.save()
         self.assertEqual(self.client.post(url).status_code, 200)
         self.assertEqual(self.client.post(url).status_code, 404)
@@ -164,6 +169,74 @@ class MediaSeekingTests(TestCase):
             file=SimpleUploadedFile(f'material.{kind}', self.content),
         ) for kind in ('mp3', 'mp4')]
 
+    @skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_video_upload_conversion_and_seeking(self):
+        from player.management.commands.prepare_videos import prepare, fast_start
+        self.user.role = 'admin'
+        self.user.save()
+        for ext, codec in [('avi', 'mpeg4'), ('wmv', 'wmv2'), ('mp4', 'mpeg4')]:
+            with self.subTest(ext=ext):
+                path = Path(self.media.name) / f'clip.{ext}'
+                subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                                'color=size=160x120:duration=1', '-c:v', codec, str(path)], check=True)
+                response = self.client.post(reverse('player:api_file_upload', args=[self.lecture.pk]),
+                                            {'file': SimpleUploadedFile(path.name, path.read_bytes())})
+                self.assertEqual(response.status_code, 200)
+                obj = LectureFile.objects.get(pk=response.json()['id'])
+                url = response.json()['url']
+                if ext != 'mp4':
+                    self.assertEqual(self.client.head(url).status_code, 202)
+                original = Path(obj.file.path)
+                if ext == 'avi':
+                    with patch('player.management.commands.prepare_videos.verify_output', side_effect=ValueError):
+                        with self.assertRaises(ValueError):
+                            prepare(obj)
+                    self.assertEqual(original.read_bytes(), path.read_bytes())
+                    self.assertFalse(list(original.parents[2].rglob('*.part.mp4')))
+                with self.captureOnCommitCallbacks(execute=True):
+                    prepare(obj)
+                    self.assertTrue(original.exists())
+                obj.refresh_from_db()
+                self.assertFalse(original.exists())
+                self.assertFalse(obj.preview)
+                self.assertEqual(obj.type, 'mp4')
+                self.assertTrue(fast_start(obj.file.path))
+                result = self.client.get(url, HTTP_RANGE='bytes=0-31')
+                self.assertEqual(result.status_code, 206)
+                self.assertIn(b'ftyp', b''.join(result.streaming_content))
+                result.close()
+
+    def test_existing_video_pair_with_shared_original(self):
+        from player.management.commands.prepare_videos import promote
+        obj = self.files[1]
+        original = Path(obj.file.path)
+        obj.preview.save('converted.mp4', SimpleUploadedFile('converted.mp4', b'converted'))
+        shared = LectureFile.objects.create(lecture=self.lecture, name=obj.name, type='mp4', file=obj.file.name)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(promote(obj, obj.preview.name))
+        obj.refresh_from_db()
+        self.assertFalse(obj.preview)
+        self.assertEqual(Path(obj.file.path).read_bytes(), b'converted')
+        self.assertTrue(original.exists())
+        with self.captureOnCommitCallbacks(execute=True):
+            shared.delete()
+        self.assertFalse(original.exists())
+
+    def test_range_near_end_of_ten_gibibyte_mp4(self):
+        # Simulate a large seekable file without allocating ten GiB on the test host.
+        from django.core.files.storage import FileSystemStorage
+        size = 10 * 1024**3
+        stream = io.BytesIO(b'end!')
+        with patch.object(FileSystemStorage, 'size', return_value=size), \
+             patch.object(FileSystemStorage, 'open', return_value=stream), \
+             patch.object(stream, 'seek', return_value=size-4) as seek:
+            response = self.client.get(reverse('player:serve_file', args=[self.files[1].pk]),
+                                       HTTP_RANGE='bytes=-4')
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response['Content-Range'], f'bytes {size-4}-{size-1}/{size}')
+            self.assertEqual(b''.join(response.streaming_content), b'end!')
+            seek.assert_called_with(size-4)
+
     def test_full_file_and_head_advertise_seeking(self):
         for obj in self.files:
             url = reverse('player:serve_file', args=[obj.pk])
@@ -221,8 +294,8 @@ class MediaSeekingTests(TestCase):
             response.close()
 
     def test_ranges_do_not_bypass_lecture_access(self):
-        self.lecture.is_public = False
-        self.lecture.save()
+        self.lecture.section.is_public = False
+        self.lecture.section.save()
         for obj in self.files:
             for url in (reverse('player:serve_file', args=[obj.pk]), obj.file.url):
                 self.assertEqual(self.client.get(url, HTTP_RANGE='bytes=0-1').status_code, 404)
@@ -321,8 +394,8 @@ class PresentationTests(TestCase):
         self.assertEqual(preview['Content-Type'], 'application/pdf')
         self.assertEqual(b''.join(preview.streaming_content), b'%PDF-1.4 slides')
         preview.close()
-        self.lecture.is_public = False
-        self.lecture.save()
+        self.lecture.section.is_public = False
+        self.lecture.section.save()
         self.assertEqual(self.client.get(response.json()['url']).status_code, 404)
         self.assertEqual(self.client.get(obj.preview.url).status_code, 404)
         self.assertEqual(self.client.post(self.url, {'file': self.upload()}).status_code, 403)
@@ -472,20 +545,17 @@ class DepartmentAccessTests(TestCase):
         self.other_department = Department.objects.create(name='Бухгалтерия')
         users = get_user_model().objects
         self.admin = users.create_user(username='admin', role='admin')
-        self.member = users.create_user(username='member', department=self.department)
-        self.outsider = users.create_user(username='outsider', department=self.other_department)
+        self.member = users.create_user(username='member')
+        self.member.departments.add(self.department)
+        self.outsider = users.create_user(username='outsider')
+        self.outsider.departments.add(self.other_department)
         self.unassigned = users.create_user(username='unassigned')
         self.section = Section.objects.create(title='Общий раздел')
         self.public = Lecture.objects.create(section=self.section, title='Общая лекция')
-        self.restricted = Lecture.objects.create(
-            section=self.section, title='Закрытая лекция', is_public=False,
-        )
-        self.restricted.departments.add(self.department)
-        self.hidden_section = Section.objects.create(title='Закрытый раздел')
-        self.hidden = Lecture.objects.create(
-            section=self.hidden_section, title='Скрытая лекция', is_public=False,
-        )
-        self.hidden.departments.add(self.department)
+        self.hidden_section = Section.objects.create(title='Закрытый раздел', is_public=False)
+        self.hidden_section.departments.add(self.department)
+        self.restricted = Lecture.objects.create(section=self.hidden_section, title='Закрытая лекция')
+        self.hidden = Lecture.objects.create(section=self.hidden_section, title='Скрытая лекция')
         self.client.force_login(self.admin)
 
     def test_admin_creates_departments_and_rejects_invalid_names(self):
@@ -503,7 +573,7 @@ class DepartmentAccessTests(TestCase):
             response = self.client.post(endpoint, {'department': department.pk if department else ''})
             self.assertEqual(response.status_code, 200)
             self.unassigned.refresh_from_db()
-            self.assertEqual(self.unassigned.department, department)
+            self.assertEqual(self.unassigned.departments.first(), department)
         for data in [{}, {'department': 'invalid'}, {'department': '999999'}, {'department': '9' * 100}]:
             self.assertEqual(self.client.post(endpoint, data).status_code, 400)
 
@@ -519,10 +589,10 @@ class DepartmentAccessTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['updated'], 3)
         for change in changes:
-            self.assertEqual(get_user_model().objects.get(pk=change['user_id']).department_id,
+            self.assertEqual(get_user_model().objects.get(pk=change['user_id']).departments.values_list('pk', flat=True).first(),
                              change['department_id'])
         self.admin.refresh_from_db()
-        self.assertIsNone(self.admin.department_id)
+        self.assertIsNone(self.admin.departments.first())
 
     def test_bulk_invalid_assignments_do_not_partially_save(self):
         valid = {'user_id': self.member.pk, 'department_id': self.other_department.pk}
@@ -541,7 +611,7 @@ class DepartmentAccessTests(TestCase):
                 })
                 self.assertEqual(response.status_code, 400)
                 self.member.refresh_from_db()
-                self.assertEqual(self.member.department_id, self.department.pk)
+                self.assertEqual(self.member.departments.get().pk, self.department.pk)
 
     def test_bulk_departments_require_admin_and_valid_payload(self):
         endpoint = reverse('player:api_user_departments_update')
@@ -553,7 +623,7 @@ class DepartmentAccessTests(TestCase):
             {'user_id': self.member.pk, 'department_id': None},
         ])}).status_code, 403)
         self.member.refresh_from_db()
-        self.assertEqual(self.member.department_id, self.department.pk)
+        self.assertEqual(self.member.departments.get().pk, self.department.pk)
         self.client.logout()
         self.assertEqual(self.client.post(endpoint).status_code, 302)
 
@@ -567,7 +637,7 @@ class DepartmentAccessTests(TestCase):
             self.assertEqual(response.status_code, 200)
             self.member.refresh_from_db()
             self.assertEqual(self.member.role, role)
-            self.assertEqual(self.member.department_id, self.other_department.pk)
+            self.assertEqual(self.member.departments.get().pk, self.other_department.pk)
             self.assertFalse(self.member.is_superuser)
             self.assertFalse(self.member.is_staff)
             self.client.force_login(self.member)
@@ -583,7 +653,7 @@ class DepartmentAccessTests(TestCase):
             self.assertEqual(response.status_code, 400)
             self.outsider.refresh_from_db()
             self.assertEqual(self.outsider.role, 'user')
-            self.assertEqual(self.outsider.department_id, self.other_department.pk)
+            self.assertEqual(self.outsider.departments.get().pk, self.other_department.pk)
         self.admin.refresh_from_db()
         self.assertEqual(self.admin.role, 'admin')
 
@@ -610,36 +680,36 @@ class DepartmentAccessTests(TestCase):
         self.assertNotContains(self.client.get(reverse('player:index')), 'Закрытая лекция')
         self.assertEqual(self.client.get(reverse('player:lecture', args=[self.restricted.pk])).status_code, 404)
 
-    def test_create_lecture_for_multiple_departments_and_switch_to_public(self):
-        response = self.client.post(reverse('player:api_lecture_create', args=[self.section.pk]), {
+    def test_create_section_for_multiple_departments_and_switch_to_public(self):
+        response = self.client.post(reverse('player:api_section_create'), {
             'title': 'Для двух отделов', 'visibility': 'departments',
             'departments': [self.department.pk, self.other_department.pk],
         })
         self.assertEqual(response.status_code, 200)
-        lecture = Lecture.objects.get(pk=response.json()['id'])
-        self.assertFalse(lecture.is_public)
-        self.assertEqual(lecture.departments.count(), 2)
+        section = Section.objects.get(pk=response.json()['id'])
+        self.assertFalse(section.is_public)
+        self.assertEqual(section.departments.count(), 2)
         for user in [self.member, self.outsider]:
-            self.assertTrue(Lecture.objects.visible_to(user).filter(pk=lecture.pk).exists())
-        self.assertFalse(Lecture.objects.visible_to(self.unassigned).filter(pk=lecture.pk).exists())
-        endpoint = reverse('player:api_lecture_update', args=[lecture.pk])
+            self.assertTrue(Section.objects.visible_to(user).filter(pk=section.pk).exists())
+        self.assertFalse(Section.objects.visible_to(self.unassigned).filter(pk=section.pk).exists())
+        endpoint = reverse('player:api_section_update', args=[section.pk])
         self.assertEqual(self.client.post(endpoint, {'title': 'Новое название'}).status_code, 200)
-        lecture.refresh_from_db()
-        self.assertFalse(lecture.is_public)
-        self.assertEqual(lecture.departments.count(), 2)
+        section.refresh_from_db()
+        self.assertFalse(section.is_public)
+        self.assertEqual(section.departments.count(), 2)
         self.assertEqual(self.client.post(endpoint, {'visibility': 'all'}).status_code, 200)
-        lecture.refresh_from_db()
-        self.assertTrue(lecture.is_public)
-        self.assertFalse(lecture.departments.exists())
+        section.refresh_from_db()
+        self.assertTrue(section.is_public)
+        self.assertFalse(section.departments.exists())
         self.assertEqual(self.client.post(endpoint, {
             'visibility': 'departments', 'departments': [self.department.pk],
         }).status_code, 200)
-        lecture.refresh_from_db()
-        self.assertFalse(lecture.is_public)
-        self.assertEqual(list(lecture.departments.all()), [self.department])
+        section.refresh_from_db()
+        self.assertFalse(section.is_public)
+        self.assertEqual(list(section.departments.all()), [self.department])
 
     def test_invalid_access_never_saves_partial_changes(self):
-        count = Lecture.objects.count()
+        count = Section.objects.count()
         for data in [
             {'visibility': 'invalid'},
             {'visibility': 'departments'},
@@ -650,17 +720,16 @@ class DepartmentAccessTests(TestCase):
             with self.subTest(data=data):
                 payload = dict(data, title='Не сохранять', has_test='1', test_url='https://forms.yandex.ru/u/abc123')
                 self.assertEqual(self.client.post(
-                    reverse('player:api_lecture_create', args=[self.section.pk]), payload,
+                    reverse('player:api_section_create'), payload,
                 ).status_code, 400)
                 self.assertEqual(self.client.post(
-                    reverse('player:api_lecture_update', args=[self.restricted.pk]), payload,
+                    reverse('player:api_section_update', args=[self.hidden_section.pk]), payload,
                 ).status_code, 400)
-        self.assertEqual(Lecture.objects.count(), count)
-        self.restricted.refresh_from_db()
-        self.assertEqual(self.restricted.title, 'Закрытая лекция')
-        self.assertEqual(self.restricted.test_url, '')
-        self.assertFalse(self.restricted.is_public)
-        self.assertEqual(list(self.restricted.departments.all()), [self.department])
+        self.assertEqual(Section.objects.count(), count)
+        self.hidden_section.refresh_from_db()
+        self.assertEqual(self.hidden_section.title, 'Закрытый раздел')
+        self.assertFalse(self.hidden_section.is_public)
+        self.assertEqual(list(self.hidden_section.departments.all()), [self.department])
 
     def test_home_and_direct_lecture_access_for_all_roles(self):
         for user, allowed in [(self.admin, True), (self.member, True),
@@ -683,7 +752,7 @@ class DepartmentAccessTests(TestCase):
 
     def test_empty_state_and_restricted_lecture_without_departments(self):
         self.public.delete()
-        self.restricted.departments.clear()
+        self.hidden_section.departments.clear()
         self.client.force_login(self.unassigned)
         self.assertContains(self.client.get(reverse('player:index')), 'Нет доступных лекций')
         self.client.force_login(self.member)
@@ -701,7 +770,7 @@ class DepartmentAccessTests(TestCase):
                         self.client.logout()
                         if user:
                             self.client.force_login(user)
-                        allowed = user and (lecture.is_public or user in [self.admin, self.member])
+                        allowed = user and (lecture.section.is_public or user in [self.admin, self.member])
                         for url in [reverse('player:serve_file', args=[lecture_file.pk]), lecture_file.file.url]:
                             response = self.client.get(url)
                             self.assertEqual(response.status_code, 200 if allowed else 404 if user else 302)
@@ -720,7 +789,7 @@ class DepartmentAccessTests(TestCase):
         for endpoint, data in endpoints:
             self.assertEqual(self.client.post(endpoint, data).status_code, 403)
         self.member.refresh_from_db()
-        self.assertEqual(self.member.department, self.department)
+        self.assertEqual(self.member.departments.get(), self.department)
         self.client.logout()
         for endpoint, data in endpoints:
             self.assertEqual(self.client.post(endpoint, data).status_code, 302)
@@ -729,7 +798,30 @@ class DepartmentAccessTests(TestCase):
     def test_admin_forms_render_current_access_and_departments(self):
         page = self.client.get(reverse('player:admin_panel'))
         self.assertContains(page, 'Пользователи, отделы и роли')
-        self.assertContains(page, 'Кто видит лекцию')
+        self.assertContains(page, 'Кто видит раздел')
         self.assertContains(page, 'data-visibility="departments"')
         self.assertContains(page, f'data-departments="{self.department.pk}"')
-        self.assertContains(page, f'value="{self.department.pk}" selected')
+        self.assertContains(page, f'value="{self.department.pk}" checked')
+
+
+    def test_multiple_departments_and_private_order(self):
+        extra = Section.objects.create(title='Другой', is_public=False)
+        extra.departments.add(self.other_department)
+        Lecture.objects.create(section=extra, title='Материал')
+        ids = [extra.pk, self.hidden_section.pk]
+        response = self.client.post(reverse('player:api_user_departments_update'), {
+            'changes': json.dumps([{'user_id': self.member.pk,
+                                    'department_ids': [self.department.pk, self.other_department.pk]}]),
+        })
+        self.assertEqual(response.status_code, 200)
+        url = reverse('player:reorder_sections')
+        self.assertEqual(self.client.post(url, {'group': 'global', 'ids': [self.section.pk, *ids]}).status_code, 200)
+        self.client.force_login(self.member)
+        self.assertEqual(self.client.post(url, {'group': 'global', 'ids': ids}).status_code, 403)
+        self.assertEqual(self.client.post(url, {'group': 'personal', 'ids': [self.section.pk]}).status_code, 409)
+        self.assertEqual(self.client.post(url, {'group': 'personal', 'ids': ids[::-1]}).status_code, 200)
+        page = self.client.get('/')
+        self.assertEqual(page.context['personal'], [self.hidden_section, extra])
+        self.assertEqual(page.context['sections'], [self.section])
+        self.client.force_login(self.admin)
+        self.assertEqual(self.client.get('/').context['personal'], [extra, self.hidden_section])

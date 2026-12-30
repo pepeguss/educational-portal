@@ -14,7 +14,7 @@ FROM python:3.14.7-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-impress fonts-dejavu fonts-liberation \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libreoffice-impress fonts-dejavu fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

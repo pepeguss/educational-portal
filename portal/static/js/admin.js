@@ -120,12 +120,13 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function syncAccessFields() {
-    accessOptions.classList.toggle('hidden', !editingLecture);
-    accessOptions.disabled = !editingLecture;
+    const section = editorUrl.startsWith('/api/section/');
+    accessOptions.classList.toggle('hidden', !section);
+    accessOptions.disabled = !section;
     const restricted = form.elements.visibility.value === 'departments';
     departmentsField.classList.toggle('hidden', !restricted);
     departmentsField.querySelectorAll('input').forEach(input => {
-      input.disabled = !editingLecture || !restricted;
+      input.disabled = !section || !restricted;
     });
   }
 
@@ -175,6 +176,7 @@ document.addEventListener('DOMContentLoaded', () => {
       data.description = descriptionInput.value.trim();
       data.has_test = hasTestInput.checked ? '1' : '0';
       data.test_url = hasTestInput.checked ? testUrlInput.value.trim() : '';
+    } else if (!accessOptions.disabled) {
       data.visibility = form.elements.visibility.value;
       data.departments = Array.from(departmentsField.querySelectorAll('input:checked'), input => input.value);
       if (data.visibility === 'departments' && !data.departments.length) {
@@ -225,16 +227,64 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   userSearch.addEventListener('input', filterUsers);
   filterUsers();
-  const departmentSelects = Array.from(departmentsForm.querySelectorAll('select[data-user-id]'));
+  const departmentSelects = Array.from(departmentsForm.querySelectorAll('fieldset[data-user-id]'));
   const departmentSave = document.getElementById('save-departments');
   const departmentStatus = document.getElementById('departments-status');
   const departmentError = document.getElementById('departments-error');
-  const savedDepartments = new Map(departmentSelects.map(select => [select, select.value]));
+  const membership = field => Array.from(field.querySelectorAll("input:checked"), input => input.value);
+  let activeMenu;
+  function positionMenu() {
+    if (!activeMenu) return;
+    const rect = activeMenu.previousElementSibling.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const above = rect.top - 16;
+    const below = window.innerHeight - rect.bottom - 16;
+    const up = below < 300 && above > below;
+    const style = activeMenu.style;
+    style.maxHeight = Math.min(340, up ? above : below) + 'px';
+    style.left = Math.max(12, Math.min(rect.left, width - activeMenu.offsetWidth - 12)) + 'px';
+    style.top = up ? 'auto' : rect.bottom + 4 + 'px';
+    style.bottom = up ? window.innerHeight - rect.top + 4 + 'px' : 'auto';
+  }
+  window.addEventListener('resize', positionMenu);
+  document.querySelector('.admin-page').addEventListener('scroll', positionMenu);
+  for (const field of departmentSelects) {
+    const button = field.querySelector('button');
+    const menu = field.querySelector('.department-menu');
+    const search = menu.querySelector('input[type=search]');
+    const labels = Array.from(menu.querySelectorAll('label'));
+    function refresh() {
+      const selected = labels.filter(label => label.querySelector('input').checked);
+      const names = selected.map(label => label.textContent.trim());
+      button.firstElementChild.textContent = names.length > 1 ? 'Отделы (' + names.length + ')' : names[0] || 'Выбрать отделы';
+      button.title = names.join(', ');
+    }
+    function filter() {
+      const query = normalizeName(search.value);
+      for (const label of labels) label.hidden = !normalizeName(label.textContent).includes(query);
+      menu.querySelector('p').hidden = !labels.length || labels.some(label => !label.hidden);
+    }
+    refresh();
+    field.addEventListener('change', refresh);
+    search.addEventListener('input', filter);
+    search.addEventListener('keydown', event => {
+      if (event.key === 'Enter') event.preventDefault();
+    });
+    menu.addEventListener('toggle', () => {
+      if (menu.matches(':popover-open')) {
+        activeMenu = menu;
+        search.value = '';
+        filter();
+        positionMenu();
+      } else if (activeMenu === menu) activeMenu = null;
+    });
+  }
+  const savedDepartments = new Map(departmentSelects.map(select => [select, membership(select).join()]));
   const roleSelects = new Map(Array.from(departmentsForm.querySelectorAll('[data-user-role]'), select => [select.dataset.userRole, select]));
   const savedRoles = new Map(Array.from(roleSelects, ([id, select]) => [id, select.value]));
   let departmentsSaving = false;
   const changedDepartments = () => departmentSelects.filter(select =>
-    select.isConnected && (select.value !== savedDepartments.get(select) || roleSelects.get(select.dataset.userId).value !== savedRoles.get(select.dataset.userId))
+    select.isConnected && (membership(select).join() !== savedDepartments.get(select) || roleSelects.get(select.dataset.userId).value !== savedRoles.get(select.dataset.userId))
   );
 
   const deleteButtons = departmentsForm.querySelectorAll('[data-delete-user]');
@@ -263,7 +313,7 @@ document.addEventListener('DOMContentLoaded', () => {
       button.closest('[data-user-row]').remove();
       filterUsers();
       document.querySelectorAll('[data-department-count]').forEach(counter => {
-        const count = departmentSelects.filter(select => select.isConnected && savedDepartments.get(select) === counter.dataset.departmentCount).length;
+        const count = departmentSelects.filter(select => select.isConnected && savedDepartments.get(select).split(',').includes(counter.dataset.departmentCount)).length;
         counter.textContent = `${count} польз.`;
       });
       departmentStatus.textContent = changedDepartments().length
@@ -299,7 +349,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (departmentsSaving || !changed.length) return;
     const changes = changed.map(select => ({
       user_id: Number(select.dataset.userId),
-      department_id: select.value ? Number(select.value) : null,
+      department_ids: membership(select).map(Number),
       ...(roleSelects.get(select.dataset.userId).value !== savedRoles.get(select.dataset.userId)
         ? { role: roleSelects.get(select.dataset.userId).value } : {}),
     }));
@@ -313,12 +363,12 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       await post(departmentsForm.action, { changes: JSON.stringify(changes) });
       changed.forEach(select => {
-        savedDepartments.set(select, select.value);
+        savedDepartments.set(select, membership(select).join());
         savedRoles.set(select.dataset.userId, roleSelects.get(select.dataset.userId).value);
       });
       departmentStatus.textContent = `Изменения сохранены: ${changed.length}`;
       document.querySelectorAll('[data-department-count]').forEach(counter => {
-        const count = departmentSelects.filter(select => select.isConnected && select.value === counter.dataset.departmentCount).length;
+        const count = departmentSelects.filter(select => select.isConnected && membership(select).includes(counter.dataset.departmentCount)).length;
         counter.textContent = `${count} польз.`;
       });
     } catch (error) {
@@ -351,6 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function openFilesManager(card) {
     lectureCard = card;
+    document.getElementById('upload-status').textContent = '';
     filesList.replaceChildren(card.querySelector('[data-lecture-files]').content.cloneNode(true));
     fileInput.value = '';
     showError(filesError);
@@ -363,24 +414,55 @@ document.addEventListener('DOMContentLoaded', () => {
     if (filesBusy) event.preventDefault();
   });
 
+  function upload(file, report) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/file/${lectureCard.dataset.lectureId}/upload/`);
+      xhr.setRequestHeader('X-CSRFToken', csrf);
+      xhr.responseType = 'json';
+      xhr.upload.onprogress = e => { if (e.lengthComputable) report(e.loaded / e.total); };
+      xhr.onload = () => {
+        if (xhr.status === 200 && xhr.response?.id) resolve(xhr.response);
+        else reject(new Error(xhr.response?.error || `Ошибка загрузки (HTTP ${xhr.status})`));
+      };
+      xhr.onerror = () => reject(new Error('Соединение прервано'));
+      const body = new FormData();
+      body.append('file', file);
+      xhr.send(body);
+    });
+  }
+
   fileInput.addEventListener('change', async () => {
-    const file = fileInput.files[0];
-    if (!file || filesBusy) return;
+    const files = Array.from(fileInput.files);
+    if (!files.length || filesBusy) return;
+    const bar = document.getElementById('upload-progress');
+    const status = document.getElementById('upload-status');
+    const failures = [];
     setFilesBusy(true);
     showError(filesError);
-    try {
-      const result = await post(`/api/file/${lectureCard.dataset.lectureId}/upload/`, { file });
-      const row = document.getElementById('file-row-template').content.cloneNode(true);
-      row.querySelector('[data-file-name]').textContent = result.name;
-      row.querySelector('[data-del-file]').dataset.delFile = result.id;
-      filesList.append(row);
-    } catch (error) {
-      showError(filesError, error.message);
-    } finally {
-      fileInput.value = '';
-      setFilesBusy(false);
-      syncFiles();
+    bar.hidden = false;
+    for (const [i, file] of files.entries()) {
+      const report = fraction => {
+        bar.value = Math.floor(100 * fraction);
+        status.textContent = `${i+1} из ${files.length} · ${file.name} · ${bar.value}%${fraction === 1 ? ' · Сохранение…' : ''}`;
+      };
+      report(0);
+      try {
+        const result = await upload(file, report);
+        const row = document.getElementById('file-row-template').content.cloneNode(true);
+        row.querySelector('[data-file-name]').textContent = result.name;
+        row.querySelector('[data-del-file]').dataset.delFile = result.id;
+        filesList.append(row);
+      } catch (error) {
+        failures.push(file.name + ' — ' + error.message);
+      }
     }
+    bar.hidden = true;
+    status.textContent = `Загружено файлов: ${files.length - failures.length} из ${files.length}`;
+    showError(filesError, failures.join(' • '));
+    fileInput.value = '';
+    setFilesBusy(false);
+    syncFiles();
   });
 
   filesList.addEventListener('click', async (event) => {
@@ -422,7 +504,7 @@ document.addEventListener('DOMContentLoaded', () => {
         roleSelects.forEach(select => { select.disabled = true; });
         try {
           const deleted = await confirmDeletion(
-            'Удалить отдел?', `Отдел «${button.dataset.departmentName}» будет удалён. Его сотрудники останутся в системе без отдела. Лекции сохранятся; доступ этого отдела к ним будет снят.`,
+            'Удалить отдел?', `Отдел «${button.dataset.departmentName}» будет удалён. Сотрудники сохранят остальные отделы. Разделы и лекции сохранятся.`,
             'Удалить отдел', () => post(`/api/department/${button.dataset.departmentId}/delete/`, {}),
           );
           if (!deleted) return;
@@ -444,7 +526,9 @@ document.addEventListener('DOMContentLoaded', () => {
         openEditor('Новый раздел', '/api/section/create/');
         break;
       case 'edit-section':
-        openEditor('Переименовать раздел', `/api/section/${sid}/update/`, {
+        openEditor('Изменить раздел', `/api/section/${sid}/update/`, {
+          visibility: section.dataset.visibility,
+          departments: section.dataset.departments,
           title: section.querySelector('.section-title').textContent,
         });
         break;
@@ -456,8 +540,6 @@ document.addEventListener('DOMContentLoaded', () => {
           title: lecture.querySelector('.lecture-title').textContent,
           description: lecture.dataset.description,
           test_url: lecture.dataset.testUrl,
-          visibility: lecture.dataset.visibility,
-          departments: lecture.dataset.departments,
         }, true);
         break;
       case 'files':

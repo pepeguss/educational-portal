@@ -17,12 +17,12 @@ from .presentations import presentation_pdf
 from .media import media_response
 from .validators import validate_yandex_form_url
 from django.db import IntegrityError, transaction
-from django.db.models import Prefetch, Count
+from django.db.models import Max, Count
 from django.urls import reverse
 from users.exports import accounts_workbook
 from users.forms import AccountCreationForm, AccountEditForm
 from users.models import Department, User
-from .models import Section, Lecture, LectureFile
+from .models import Section, Lecture, LectureFile, VIDEO_TYPES
 
 @login_required
 @xframe_options_exempt  
@@ -31,10 +31,24 @@ def serve_file(request, file_id):
         LectureFile.objects.filter(lecture__in=Lecture.objects.visible_to(request.user)),
         id=file_id,
     )
-    
-    
+
+    if obj.video_status == 'converting' and request.GET.get('source') != 'original':
+        return HttpResponse(status=202)
+    if obj.type in VIDEO_TYPES and obj.preview and not (
+        obj.type == 'mp4' and request.GET.get('source') == 'original'
+    ):
+        obj.file = obj.preview
+        obj.name = obj.name.rsplit('.', 1)[0] + '.mp4'
+        obj.type = 'mp4'
+    if obj.type in VIDEO_TYPES and obj.type != 'mp4':
+        return HttpResponse(status=422 if obj.video_status == 'failed' else 202)
     if obj.type in ('mp4', 'mp3'):
-        return media_response(request, obj)
+        response = media_response(request, obj)
+        response['X-Video-Source'] = 'preview' if obj.preview and obj.file == obj.preview else 'original'
+        if obj.type == 'mp4' and not obj.video_status:
+            response['X-Video-Pending'] = '1'
+        response['Cache-Control'] = 'private, no-store'
+        return response
     if obj.type == 'pptx':
         if not obj.preview:
             return JsonResponse({'error': 'Предпросмотр отсутствует. Загрузите презентацию заново.'}, status=404)
@@ -53,15 +67,52 @@ def serve_media(request, path):
 
 
 def learning_sections(user):
-    lectures = Lecture.objects.visible_to(user)
-    return Section.objects.filter(lectures__in=lectures).distinct().prefetch_related(
-        Prefetch('lectures', queryset=lectures),
-    )
+    return Section.objects.visible_to(user).filter(lectures__isnull=False).distinct().prefetch_related('lectures')
 
 
 @login_required
 def index_view(request):
-    return render(request, 'player/index.html', {'sections': learning_sections(request.user)})
+    sections = list(learning_sections(request.user))
+
+    def ordered(group, public):
+        rank = {pk: i for i, pk in enumerate(request.user.section_order.get(group, []))}
+        return sorted((sec for sec in sections if sec.is_public == public),
+                      key=lambda sec: rank.get(sec.pk, len(rank)))
+
+    return render(request, 'player/index.html', {
+        'sections': ordered('public', True), 'personal': ordered('personal', False), 'home': True,
+    })
+
+
+@login_required
+@require_POST
+@transaction.atomic
+def reorder_sections(request):
+    group = request.POST.get('group')
+    if group == 'global':
+        if request.user.role != 'admin':
+            return JsonResponse({'error': 'Forbidden'}, status=403)
+        sections = Section.objects.all()
+    elif group in ('public', 'personal'):
+        sections = learning_sections(request.user).filter(is_public=group == 'public')
+    else:
+        return JsonResponse({'error': 'Неизвестная группа'}, status=400)
+    items = {section.pk: section for section in sections}
+    try:
+        ids = [int(value) for value in request.POST.getlist('ids')]
+        if len(ids) != len(items) or set(ids) != items.keys():
+            raise ValueError
+    except ValueError:
+        return JsonResponse({'error': 'Состав разделов изменился. Обновите страницу.'}, status=409)
+    if group == 'global':
+        for position, pk in enumerate(ids):
+            items[pk].order = position
+        Section.objects.bulk_update(items.values(), ['order'])
+    else:
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        user.section_order[group] = ids
+        user.save(update_fields=['section_order'])
+    return JsonResponse({'ok': True})
 
 
 @login_required
@@ -84,11 +135,11 @@ def lecture_view(request, lecture_id):
 def admin_view(request):
     if request.user.role != 'admin':
         return redirect('player:index')
-    sections = Section.objects.prefetch_related('lectures__files', 'lectures__departments').all()
+    sections = Section.objects.prefetch_related('lectures__files', 'departments').all()
     return render(request, 'player/admin.html', {
         'sections': sections,
         'departments': Department.objects.annotate(user_count=Count('users')),
-        'portal_users': User.objects.select_related('department').order_by('full_name', 'username'),
+        'portal_users': User.objects.prefetch_related('departments').order_by('full_name', 'username'),
     })
 
 @login_required
@@ -244,8 +295,7 @@ def api_user_department_update(request, user_id):
             department = Department.objects.get(pk=int(department_id))
         except (ValueError, OverflowError, Department.DoesNotExist):
             return JsonResponse({'error': 'Выбранный отдел не существует.'}, status=400)
-    user.department = department
-    user.save(update_fields=['department'])
+    user.departments.set([department] if department else [])
     return JsonResponse({'ok': True})
 
 
@@ -267,11 +317,15 @@ def api_user_departments_update(request):
             department_id = change.get('department_id')
             if type(user_id) is not int or not 0 < user_id <= 2**63 - 1 or user_id in assignments:
                 raise ValueError
-            if 'department_id' not in change or (department_id is not None and (
-                type(department_id) is not int or not 0 < department_id <= 2**63 - 1
-            )):
+            if 'department_ids' in change:
+                ids = change['department_ids']
+            elif 'department_id' in change:
+                ids = [] if department_id is None else [department_id]
+            else:
                 raise ValueError
-            assignments[user_id] = department_id
+            if not isinstance(ids, list) or any(type(pk) is not int or not 0 < pk < 2**63 for pk in ids):
+                raise ValueError
+            assignments[user_id] = ids
             if 'role' in change:
                 if change['role'] not in ('user', 'admin'):
                     raise ValueError
@@ -284,12 +338,11 @@ def api_user_departments_update(request):
     try:
         with transaction.atomic():
             users = list(User.objects.select_for_update().filter(pk__in=assignments))
-            department_ids = {value for value in assignments.values() if value is not None}
+            department_ids = {pk for ids in assignments.values() for pk in ids}
             if len(users) != len(assignments) or Department.objects.filter(pk__in=department_ids).count() != len(department_ids):
                 return JsonResponse({'error': 'Пользователь или отдел больше не существует. Обновите страницу.'}, status=400)
             for user in users:
-                user.department_id = assignments[user.pk]
-            User.objects.bulk_update(users, ['department'], batch_size=200)
+                user.departments.set(assignments[user.pk])
             role_users = [user for user in users if user.pk in roles]
             for user in role_users:
                 user.role = roles[user.pk]
@@ -300,16 +353,16 @@ def api_user_departments_update(request):
     return JsonResponse({'ok': True, 'updated': len(users)})
 
 
-def lecture_access(request, lecture=None):
+def section_access(request, section=None):
     visibility = request.POST.get('visibility')
     if visibility is None:
-        if lecture is None:
+        if section is None:
             return True, []
-        return lecture.is_public, list(lecture.departments.all())
+        return section.is_public, list(section.departments.all())
     if visibility == 'all':
         return True, []
     if visibility != 'departments':
-        raise ValidationError('Выберите, кому доступна лекция.')
+        raise ValidationError('Выберите, кому доступен раздел.')
     try:
         ids = {int(value) for value in request.POST.getlist('departments')}
         departments = list(Department.objects.filter(pk__in=ids))
@@ -342,7 +395,10 @@ def api_section_create(request):
     title = request.POST.get('title', '').strip()
     if not title:
         return JsonResponse({'error': 'Пустой заголовок'}, status=400)
-    sec = Section.objects.create(title=title)
+    sec = Section(title=title, order=(Section.objects.aggregate(last=Max('order'))['last'] or 0) + 1)
+    error = save_section(request, sec)
+    if error:
+        return error
     return JsonResponse({'id': sec.id, 'title': sec.title})
 
 @login_required
@@ -352,8 +408,19 @@ def api_section_update(request, section_id):
         return JsonResponse({'error': 'Forbidden'}, status=403)
     sec = get_object_or_404(Section, id=section_id)
     sec.title = request.POST.get('title', sec.title).strip()
+    return save_section(request, sec) or JsonResponse({'ok': True})
+
+
+@transaction.atomic
+def save_section(request, sec):
+    if not 1 <= len(sec.title) <= 200:
+        return JsonResponse({'error': 'Введите название до 200 символов.'}, status=400)
+    try:
+        sec.is_public, departments = section_access(request, sec if sec.pk else None)
+    except ValidationError as error:
+        return JsonResponse({'error': error.messages[0]}, status=400)
     sec.save()
-    return JsonResponse({'ok': True})
+    sec.departments.set(departments)
 
 @login_required
 @require_POST
@@ -368,19 +435,19 @@ def api_section_delete(request, section_id):
 def api_lecture_create(request, section_id):
     if request.user.role != 'admin':
         return JsonResponse({'error': 'Forbidden'}, status=403)
+    if 'visibility' in request.POST or 'departments' in request.POST:
+        return JsonResponse({'error': 'Права задаются в разделе. Обновите страницу.'}, status=400)
     sec = get_object_or_404(Section, id=section_id)
     title = request.POST.get('title', '').strip()
     desc = request.POST.get('description', '').strip()
     try:
         test_url = lecture_test_url(request)
-        is_public, departments = lecture_access(request)
     except ValidationError as error:
         return JsonResponse({'error': error.messages[0]}, status=400)
     with transaction.atomic():
         lec = Lecture.objects.create(
-            section=sec, title=title, description=desc, test_url=test_url, is_public=is_public,
+            section=sec, title=title, description=desc, test_url=test_url,
         )
-        lec.departments.set(departments)
     return JsonResponse({'id': lec.id, 'title': lec.title})
 
 @login_required
@@ -388,17 +455,17 @@ def api_lecture_create(request, section_id):
 def api_lecture_update(request, lecture_id):
     if request.user.role != 'admin':
         return JsonResponse({'error': 'Forbidden'}, status=403)
+    if 'visibility' in request.POST or 'departments' in request.POST:
+        return JsonResponse({'error': 'Права задаются в разделе. Обновите страницу.'}, status=400)
     lec = get_object_or_404(Lecture, id=lecture_id)
     try:
         lec.test_url = lecture_test_url(request, lec.test_url)
-        lec.is_public, departments = lecture_access(request, lec)
     except ValidationError as error:
         return JsonResponse({'error': error.messages[0]}, status=400)
     lec.title = request.POST.get('title', lec.title).strip()
     lec.description = request.POST.get('description', lec.description).strip()
     with transaction.atomic():
         lec.save()
-        lec.departments.set(departments)
     return JsonResponse({'ok': True})
 
 @login_required
@@ -419,7 +486,7 @@ def api_file_upload(request, lecture_id):
     if not f:
         return JsonResponse({'error': 'Нет файла'}, status=400)
     ext = f.name.rsplit('.', 1)[-1].lower()
-    if ext not in ('pdf', 'docx', 'pptx', 'mp4', 'mp3'):
+    if ext not in dict(LectureFile.TYPE_CHOICES):
         return JsonResponse({'error': 'Недопустимый формат'}, status=400)
     preview = None
     if ext == 'pptx':

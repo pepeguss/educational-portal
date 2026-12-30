@@ -1,0 +1,7 @@
+{% if not forloop.first or not forloop.last %}
+<div class="move-tools">
+  <span draggable="true" title="Перетащить раздел" aria-hidden="true">⠿</span>
+  <button type="button" data-step="-1" aria-label="Поднять раздел">↑</button>
+  <button type="button" data-step="1" aria-label="Опустить раздел">↓</button>
+</div>
+{% endif %}

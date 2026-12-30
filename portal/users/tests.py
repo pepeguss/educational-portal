@@ -108,9 +108,10 @@ class AccountEditTests(TestCase):
         self.admin = User.objects.create_user(username='admin', role='admin')
         self.department = Department.objects.create(name='Производство')
         self.worker = User.objects.create_user(
-            username='worker', full_name='Иванов Иван', department=self.department,
+            username='worker', full_name='Иванов Иван',
             password='Original-4-worker!',
         )
+        self.worker.departments.add(self.department)
         self.url = reverse('player:admin_user_edit', args=[self.worker.pk])
         self.changes = {'username': 'employee', 'full_name': 'Петров Иван', 'password': ''}
 
@@ -137,7 +138,7 @@ class AccountEditTests(TestCase):
         self.assertEqual(self.worker.full_name, self.changes['full_name'])
         self.assertEqual(self.worker.username, self.changes['username'])
         self.assertEqual(self.worker.password, old_hash)
-        self.assertEqual(self.worker.department, self.department)
+        self.assertEqual(self.worker.departments.get(), self.department)
         self.assertEqual(self.worker.role, 'user')
 
     def test_password_reset_allows_new_password_and_revokes_old_session(self):

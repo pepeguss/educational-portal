@@ -102,7 +102,7 @@ document.addEventListener('DOMContentLoaded', () => {
     cleanup = () => {};
     const { fileType, fileUrl, fileName } = data;
     viewer.classList.toggle('document-viewer', ['pdf', 'docx', 'pptx'].includes(fileType));
-    viewer.classList.toggle('media-viewer', ['mp4', 'mp3'].includes(fileType));
+    viewer.classList.toggle('media-viewer', Boolean(data.video) || fileType === 'mp3');
     viewer.innerHTML = '<div class="viewer-placeholder flex items-center justify-center h-[420px] text-gray-400">Загрузка…</div>';
 
     if (fileType === 'pdf' || fileType === 'pptx') {
@@ -164,13 +164,50 @@ document.addEventListener('DOMContentLoaded', () => {
         if (current === revision) showError(e);
       }
     }
-    else if (fileType === 'mp4') {
-      viewer.innerHTML = `
-        <div class="video-stage">
-          <video src="${fileUrl}" controls controlslist="nodownload noremoteplayback"
-                 playsinline disablepictureinpicture oncontextmenu="return false"
-                 class="max-h-full max-w-full"></video>
-        </div>`;
+    else if (data.video) {
+      let timer;
+      let video;
+      cleanup = () => {
+        clearTimeout(timer);
+        if (video) {
+          video.onerror = null;
+          video.removeAttribute('src');
+          video.load();
+        }
+      };
+      const check = async (waitForPreview = false) => {
+        try {
+          const res = await fetch(fileUrl, { method: 'HEAD', cache: 'no-store' });
+          if (current !== revision) return;
+          if (res.status === 202 || (waitForPreview && res.headers.has('X-Video-Pending'))) {
+            viewer.textContent = 'Видео обрабатывается. Проигрыватель появится автоматически.';
+            timer = setTimeout(() => check(true), 10000);
+            return;
+          }
+          if (!res.ok || res.redirected) throw new Error();
+          showVideo(res.headers.get('X-Video-Source'), res.headers.has('X-Video-Pending'));
+        } catch {
+          if (current === revision) viewer.textContent = 'Не удалось подготовить видео. Обратитесь к администратору.';
+        }
+      };
+      function showVideo(source, pending) {
+        viewer.innerHTML = `
+          <div class="video-stage">
+            <video preload="metadata" controls controlslist="nodownload noremoteplayback"
+                   playsinline disablepictureinpicture oncontextmenu="return false"
+                   class="max-h-full max-w-full"></video>
+          </div>`;
+        video = viewer.querySelector('video');
+        video.onerror = () => {
+          if (pending) {
+            check(true);
+            return;
+          }
+          viewer.textContent = 'Ошибка воспроизведения. Проверьте соединение или повторите после обработки видео.';
+        };
+        video.src = source === 'original' ? fileUrl + '?source=original' : fileUrl;
+      }
+      check();
     }
     else if (fileType === 'mp3') {
       viewer.innerHTML = `

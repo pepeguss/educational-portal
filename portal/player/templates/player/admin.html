@@ -18,7 +18,7 @@
             <button type="button" data-act="del-department" data-department-id="{{ department.id }}" data-department-name="{{ department.name }}" aria-label="Удалить отдел {{ department.name }}" class="ml-2 px-3 py-2 text-sm rounded-lg border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-50">Удалить</button>
           </div>
         {% empty %}
-          <p class="text-sm text-gray-500">Создайте отдел, чтобы назначить ему пользователей и лекции.</p>
+          <p class="text-sm text-gray-500">Создайте отдел, чтобы назначить ему пользователей и разделы.</p>
         {% endfor %}
       </div>
     </section>
@@ -28,7 +28,7 @@
       {% for message in messages %}
         <p role="status" class="mt-3 text-sm text-graphite-900 bg-graphite-50 rounded-lg px-3 py-2">{{ message }}</p>
       {% endfor %}
-      <p class="mt-3 text-sm text-gray-500">У каждого пользователя один отдел. Пользователям без отдела доступны общие лекции. Администраторы видят все лекции и управляют порталом.</p>
+      <p class="mt-3 text-sm text-gray-500">Можно отметить несколько отделов. Без отдела доступны только общие разделы. Администраторы видят все разделы.</p>
       <a href="{% url 'player:admin_user_create' %}" class="inline-flex mt-4 px-4 py-2 rounded-lg bg-amber-500 text-graphite-900 text-sm font-medium hover:bg-amber-600">+ Создать пользователей</a>
       <label for="user-search" class="block mt-4">
         <span class="block text-sm font-medium text-gray-700 mb-1">Поиск по ФИО</span>
@@ -41,16 +41,24 @@
         {% for portal_user in portal_users %}
           <div data-user-row data-user-full-name="{{ portal_user.full_name }}" class="border-t border-gray-100 pt-3">
             <div class="admin-user flex flex-wrap items-center gap-3">
-              <label for="user-department-{{ portal_user.id }}" class="flex-1 min-w-0">
+              <div class="flex-1 min-w-0">
                 <span class="block font-medium break-words">{{ portal_user.full_name|default:"ФИО не указано" }}</span>
                 <span class="block text-xs text-gray-500 break-words">{{ portal_user.username }}</span>
-              </label>
-              <select id="user-department-{{ portal_user.id }}" data-user-id="{{ portal_user.id }}" aria-label="Отдел пользователя {{ portal_user.full_name|default:'ФИО не указано' }}" class="max-w-full sm:w-56 border border-gray-200 rounded-lg px-3 py-2 text-sm">
-                <option value="">Без отдела</option>
-                {% for department in departments %}
-                  <option value="{{ department.id }}" {% if portal_user.department_id == department.id %}selected{% endif %}>{{ department.name }}</option>
-                {% endfor %}
-              </select>
+              </div>
+              <fieldset data-user-id="{{ portal_user.id }}" class="membership">
+                <button type="button" class="membership-toggle" popovertarget="departments-{{ portal_user.id }}">
+                  <span>Выбрать отделы</span><span aria-hidden="true">⌄</span>
+                </button>
+                <div popover id="departments-{{ portal_user.id }}" class="department-menu">
+                  <input type="search" placeholder="Поиск отдела" aria-label="Поиск отдела" autocomplete="off">
+                  <div class="department-options">
+                    {% for department in departments %}
+                      <label><input type="checkbox" value="{{ department.id }}" {% if department in portal_user.departments.all %}checked{% endif %}> {{ department.name }}</label>
+                    {% empty %}Нет отделов{% endfor %}
+                    <p hidden class="text-gray-500">Ничего не найдено</p>
+                  </div>
+                </div>
+              </fieldset>
               <select id="user-role-{{ portal_user.id }}" data-user-role="{{ portal_user.id }}" {% if portal_user.id == user.id %}disabled data-own-role title="Нельзя снять роль администратора у своего аккаунта"{% endif %} aria-label="Роль пользователя {{ portal_user.full_name|default:'ФИО не указано' }}" class="max-w-full sm:w-48 border border-gray-200 rounded-lg px-3 py-2 text-sm disabled:opacity-50">
                 <option value="user" {% if portal_user.role == 'user' %}selected{% endif %}>Пользователь</option>
                 <option value="admin" {% if portal_user.role == 'admin' %}selected{% endif %}>Администратор</option>
@@ -77,28 +85,37 @@
       <button id="btn-add-section" data-act="add-section" class="px-4 py-2 rounded-lg bg-amber-500 text-graphite-900 font-medium hover:bg-amber-600 transition">+ Раздел</button>
     </div>
 
-    <div id="admin-sections" class="space-y-4">
+    <p class="text-sm text-gray-500 mb-3">Перетащите раздел за ⠿ или используйте стрелки. Порядок сохранится для пользователей без личной сортировки.</p>
+    <div id="admin-sections" data-sort="global" class="space-y-4">
       {% for section in sections %}
-        <div class="bg-white rounded-xl border border-gray-200 p-5" data-section-id="{{ section.id }}">
-          <div class="admin-heading flex items-center justify-between mb-4">
-            <div>
-              <h3 class="text-lg font-semibold text-graphite-900 section-title">{{ section.title }}</h3>
-              <p class="text-xs text-gray-500">{{ section.lectures.count }} лекций</p>
+        <div class="bg-white rounded-xl border border-gray-200 p-5" data-section-id="{{ section.id }}" data-visibility="{% if section.is_public %}all{% else %}departments{% endif %}" data-departments="{% for department in section.departments.all %}{{ department.id }}{% if not forloop.last %},{% endif %}{% endfor %}">
+          <div class="admin-section-bar">
+            {% include "player/_move.html" %}
+            <div class="admin-section-info">
+              <h3 class="font-semibold text-graphite-900">
+                <button type="button" class="section-toggle" aria-expanded="true" aria-controls="lectures-{{ section.id }}">
+                  <span class="section-title">{{ section.title }}</span>
+                </button>
+              </h3>
+              <div class="section-meta text-gray-500">
+                <span>Доступ: {% if section.is_public %}все пользователи{% else %}{% for department in section.departments.all %}{{ department.name }}{% if not forloop.last %}, {% endif %}{% empty %}только администраторы{% endfor %}{% endif %}</span>
+                <span>{{ section.lecture_count_label }}</span>
+              </div>
             </div>
             <div class="admin-actions flex gap-2">
-              <button data-act="edit-section" class="px-3 py-1.5 text-xs rounded-lg bg-white border border-gray-200 hover:border-amber-500">Переименовать</button>
+              <button data-act="edit-section" class="px-3 py-1.5 text-xs rounded-lg bg-white border border-gray-200 hover:border-amber-500">Изменить</button>
               <button data-act="add-lecture" class="px-3 py-1.5 text-xs rounded-lg bg-graphite-900 text-white hover:bg-graphite-700">+ Лекция</button>
               <button data-act="del-section" class="px-3 py-1.5 text-xs rounded-lg bg-white border border-red-200 text-red-600 hover:bg-red-50">Удалить раздел</button>
             </div>
           </div>
 
-          <div class="space-y-2">
+          <div id="lectures-{{ section.id }}" class="space-y-2 mt-4">
             {% for lecture in section.lectures.all %}
-              <div class="bg-graphite-50 rounded-lg p-3 admin-lecture flex items-center justify-between" data-lecture-id="{{ lecture.id }}" data-description="{{ lecture.description }}" data-test-url="{{ lecture.test_url }}" data-visibility="{% if lecture.is_public %}all{% else %}departments{% endif %}" data-departments="{% for department in lecture.departments.all %}{{ department.id }}{% if not forloop.last %},{% endif %}{% endfor %}">
+              <div class="bg-graphite-50 rounded-lg p-3 admin-lecture flex items-center justify-between" data-lecture-id="{{ lecture.id }}" data-description="{{ lecture.description }}" data-test-url="{{ lecture.test_url }}">
                 <div>
                   <div class="font-medium text-graphite-900 lecture-title">{{ lecture.title }}</div>
                   <div class="text-xs text-gray-500"><span data-file-count>{{ lecture.files.count }}</span> файл(ов)</div>
-                  <div class="text-xs text-gray-500 mt-1">Доступ: {% if lecture.is_public %}все пользователи{% else %}{% for department in lecture.departments.all %}{{ department.name }}{% if not forloop.last %}, {% endif %}{% empty %}только администраторы{% endfor %}{% endif %}</div>
+
                 </div>
                 <div class="admin-actions flex gap-2">
                   <button data-act="edit-lecture" class="px-3 py-1.5 text-xs rounded-lg bg-white border border-gray-200 hover:border-amber-500">Изменить</button>
@@ -129,5 +146,5 @@
 {% endblock %}
 
 {% block extra_scripts %}
-  <script src="{% static 'js/admin.js' %}?v=10"></script>
+  <script src="{% static 'js/admin.js' %}?v=13"></script>
 {% endblock %}

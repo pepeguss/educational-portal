@@ -1,0 +1,26 @@
+      <div class="space-y-4 text-left" {% if home %}data-sort="{{ group }}"{% endif %}>
+        {% for section in sections %}
+          <div data-section-id="{{ section.id }}" class="border border-gray-200 rounded-xl overflow-hidden">
+            <div class="section-bar px-4 py-3 bg-graphite-900 text-white">
+              {% if home %}{% include "player/_move.html" %}{% endif %}
+              <button type="button" class="section-toggle" aria-expanded="true" aria-controls="lectures-{{ section.id }}">
+                <span>
+                  <span class="block text-sm font-semibold">{{ section.title }}</span>
+                  <span class="block text-xs text-gray-400">{{ section.lectures.count }} лекц.</span>
+                </span>
+              </button>
+            </div>
+            <div id="lectures-{{ section.id }}">
+            {% for lecture in section.lectures.all %}
+              <a href="{% url 'player:lecture' lecture.id %}"
+                 class="block w-full text-left px-4 py-2.5 text-sm text-gray-700 hover:bg-amber-50 hover:text-amber-700 border-t border-gray-100 transition flex items-center justify-between group">
+                <span class="min-w-0 break-words">{{ lecture.title }}</span>
+                <svg class="w-4 h-4 shrink-0 text-gray-300 group-hover:text-amber-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+              </a>
+            {% endfor %}
+            </div>
+          </div>
+        {% empty %}
+          <p class="text-sm text-gray-400">Нет доступных лекций</p>
+        {% endfor %}
+      </div>

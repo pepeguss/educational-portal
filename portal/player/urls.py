@@ -16,6 +16,7 @@ urlpatterns = [
     path('api/users/departments/', views.api_user_departments_update, name='api_user_departments_update'),
     path('api/user/<int:user_id>/delete/', views.api_user_delete, name='api_user_delete'),
 
+    path('api/section/order/', views.reorder_sections, name='reorder_sections'),
     path('api/section/create/', views.api_section_create, name='api_section_create'),
     path('api/section/<int:section_id>/update/', views.api_section_update, name='api_section_update'),
     path('api/section/<int:section_id>/delete/', views.api_section_delete, name='api_section_delete'),

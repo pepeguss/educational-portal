@@ -21,10 +21,8 @@ class User(AbstractUser):
     )
     full_name = models.CharField('ФИО', max_length=200)
     role = models.CharField('Роль', max_length=10, choices=ROLE_CHOICES, default='user')
-    department = models.ForeignKey(
-        Department, on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='users', verbose_name='Отдел',
-    )
+    departments = models.ManyToManyField(Department, blank=True, related_name='users', verbose_name='Отделы')
+    section_order = models.JSONField(default=dict, blank=True)
 
     class Meta:
         verbose_name = 'Пользователь'

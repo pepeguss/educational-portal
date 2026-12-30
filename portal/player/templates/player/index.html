@@ -9,7 +9,13 @@
           <img src="{% static "img/logo.png" %}" class="w-32 h-32 object-contain">
       </div>
       <h2 class="text-3xl font-semibold text-graphite-900 mb-3">Добро пожаловать, {{ user.full_name }}!</h2>
-      <p class="text-gray-500 max-w-md mx-auto">Выберите раздел в меню обучения, чтобы начать обучение.</p>
+      {% csrf_token %}
+      {% if personal %}
+        <h3 class="text-sm font-semibold text-gray-500 mb-3">{% if user.role == 'admin' %}Разделы для отделов{% else %}Разделы ваших отделов{% endif %}</h3>
+        {% include "player/_sections.html" with sections=personal group="personal" %}
+      {% else %}
+        <p class="text-gray-500">Выберите лекцию в общих разделах.</p>
+      {% endif %}
     </div>
   </main>
 {% endblock %}

@@ -9,4 +9,5 @@ if sys.argv[1:2] == ['gunicorn']:
     shutil.copytree('/opt/portal-vendor', 'static/vendor', dirs_exist_ok=True)
     subprocess.run([sys.executable, 'manage.py', 'migrate', '--noinput'], check=True)
     subprocess.run([sys.executable, 'manage.py', 'collectstatic', '--noinput'], check=True)
+    subprocess.Popen([sys.executable, 'manage.py', 'prepare_videos', '--watch'])
 os.execvp(sys.argv[1], sys.argv[1:])
